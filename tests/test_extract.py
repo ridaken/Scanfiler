@@ -28,10 +28,10 @@ def test_corrupt_pdf_surfaces_error(tmp_path):
 
 
 def test_pdf_text_mode_carries_no_images(tmp_path):
-    import fitz
+    import pymupdf
 
     f = tmp_path / "doc.pdf"
-    doc = fitz.open()
+    doc = pymupdf.open()
     doc.new_page().insert_text((72, 72), "Plenty of words " * 30)
     doc.save(str(f))
     doc.close()
@@ -42,10 +42,10 @@ def test_pdf_text_mode_carries_no_images(tmp_path):
 
 
 def test_pdf_vision_mode_renders_images(tmp_path):
-    import fitz
+    import pymupdf
 
     f = tmp_path / "doc.pdf"
-    doc = fitz.open()
+    doc = pymupdf.open()
     doc.new_page().insert_text((72, 72), "x")
     doc.save(str(f))
     doc.close()

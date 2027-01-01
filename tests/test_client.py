@@ -49,7 +49,8 @@ class _FakeClient:
 
 
 def _decision_payload(**over):
-    base = {"filename": "Doc", "subdir": "Misc", "confidence": 0.7}
+    base = {"filename": "Doc", "subdir": "Misc", "confidence": 0.7,
+            "doc_type": "invoice", "summary": "A bill."}
     base.update(over)
     return {"choices": [{"message": {"content": json.dumps(base)}}]}
 
@@ -119,7 +120,8 @@ def test_aierror_carries_status_and_response():
     assert "overloaded" in (err.response_text or "")
     assert err.attempts == 3
     assert err.url.endswith("/chat/completions")
-    detail = err.detail()
+    assert "overloaded" not in err.detail()
+    detail = err.detail(include_payloads=True)
     assert "status_code=500" in detail and "overloaded" in detail
 
 
@@ -135,3 +137,12 @@ def test_redact_request_hides_base64_image():
     assert "base64" not in redacted_url and "chars" in redacted_url
     # original is untouched (deep copy)
     assert body["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image")
+
+
+@pytest.mark.parametrize("overrides", [
+    {"summary": "  "}, {"doc_type": ""}, {"confidence": 5}, {"confidence": float("nan")},
+])
+def test_incomplete_or_invalid_provider_output_is_rejected(overrides):
+    _FakeClient.script = [_FakeResponse(_decision_payload(**overrides)) for _ in range(3)]
+    with pytest.raises(RuntimeError, match="failed after 3 attempts"):
+        _client().decide("sys", [], [], True)

@@ -28,7 +28,8 @@ def test_process_all_includes_named_files(config, stub_client, workspace):
 def test_blocked_new_subdir_routes_to_unsorted(config, workspace):
     config.naming.allow_new_subdirs = False
     client = _FixedClient(
-        Decision(filename="Doc", subdir="BrandNew", is_new_subdir=True, confidence=0.99)
+        Decision(filename="Doc", subdir="BrandNew", is_new_subdir=True, confidence=0.99,
+                 doc_type="doc", summary="A doc.")
     )
     with Ledger(config.logging.ledger_db) as ledger:
         proposals, stats = plan(config, client, ledger)
@@ -67,7 +68,8 @@ def test_text_mode_skips_image_files_without_sending(config, workspace):
     class _Recording:
         def decide(self, system_prompt, content, subdirs, allow_new):
             calls.append(content)
-            return Decision(filename="Doc", subdir="Misc", confidence=0.9)
+            return Decision(filename="Doc", subdir="Misc", confidence=0.9,
+                            doc_type="doc", summary="A doc.")
 
     with Ledger(config.logging.ledger_db) as ledger:
         proposals, stats = plan(config, _Recording(), ledger)
@@ -91,3 +93,21 @@ def test_ignore_globs_exclude_hidden_and_partial(config, workspace):
     selected = {p.name for p in iter_inbox(config)}
     assert ".hidden.pdf" not in selected
     assert "SCAN0007.pdf.partial" not in selected
+
+
+def test_new_folder_policy_uses_disk_and_skip_never_files(config, workspace):
+    config.naming.allow_new_subdirs = False
+    client = _FixedClient(Decision(filename="Doc", subdir="BrandNew", confidence=0.99,
+                                   doc_type="doc", summary="A doc."))
+    with Ledger(config.logging.ledger_db) as ledger:
+        proposals, _ = plan(config, client, ledger)
+        assert len(proposals) == 3 and all(p.unsorted for p in proposals)
+        for p in proposals:
+            ledger.forget(p.file_hash)
+        folder = config.paths.library_dir / "BrandNew"
+        folder.mkdir()
+        (folder / "Doc.pdf").write_bytes(b"existing")
+        config.apply.on_collision = "skip"
+        proposals, _ = plan(config, client, ledger)
+        assert len(proposals) == 2
+        assert all(p.subdir == "BrandNew" and not p.unsorted for p in proposals)

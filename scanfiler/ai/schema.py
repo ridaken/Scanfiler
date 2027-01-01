@@ -8,7 +8,7 @@ compatible servers (llama-server, etc.) force schema-valid output.
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class Decision(BaseModel):
@@ -19,11 +19,18 @@ class Decision(BaseModel):
         description="Target subfolder; one of the provided list unless is_new_subdir"
     )
     is_new_subdir: bool = False
-    doc_type: str = ""
+    doc_type: str
     date: str | None = None  # ISO 'YYYY' / 'YYYY-MM' / 'YYYY-MM-DD'; null if unknown
-    summary: str = ""
+    summary: str
     tags: list[str] = Field(default_factory=list)
-    confidence: float = 0.0
+    confidence: float = Field(ge=0, le=1, allow_inf_nan=False)
+
+    @field_validator("filename", "subdir", "doc_type", "summary")
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be blank")
+        return value.strip()
 
 
 def build_response_format(existing_subdirs: list[str], allow_new: bool) -> dict:

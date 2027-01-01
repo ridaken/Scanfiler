@@ -1,8 +1,7 @@
 """Orchestration: walk the inbox, dedupe, extract, call the AI, emit proposals.
 
-One file at a time (per-file reasoning), exactly like actual-ai-categorizer processes
-one transaction at a time. Nothing here mutates the filesystem — it produces Proposal
-objects; apply.py performs the moves.
+The ledger records proposed decisions and cached source fingerprints.
+Only apply.py writes documents into the library.
 """
 
 from __future__ import annotations
@@ -11,14 +10,14 @@ import fnmatch
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .ai import prompt as prompt_mod
 from .ai.client import AIClient, AIError
 from .config import Config
 from .extract import classify, extract
-from .ledger import STATUS_ERROR, Ledger, LedgerEntry, hash_file
+from .ledger import STATUS_ERROR, STATUS_PROPOSED, Ledger, LedgerEntry
 from .naming import (
     normalize_extension,
     resolve_collision,
@@ -26,6 +25,7 @@ from .naming import (
     sanitize_subdir,
     with_date_prefix,
 )
+from .paths import checked
 from .proposals import Proposal
 
 _NULL_LOG = logging.getLogger("scanfiler.pipeline.null")
@@ -47,7 +47,8 @@ def list_subdirs(library_dir: Path) -> list[str]:
     if not library_dir.is_dir():
         return []
     return sorted(
-        p.name for p in library_dir.iterdir() if p.is_dir() and not p.name.startswith(".")
+        p.name for p in library_dir.iterdir()
+        if not p.is_symlink() and p.is_dir() and not p.name.startswith(".")
     )
 
 
@@ -79,6 +80,8 @@ def _selected(path: Path, cfg: Config) -> bool:
 
 def _walk(cfg: Config):
     """All regular files under the inbox, sorted for deterministic ordering."""
+    if not cfg.paths.inbox_dir.is_dir():
+        raise FileNotFoundError(f"Inbox unavailable: {cfg.paths.inbox_dir}")
     for path in sorted(cfg.paths.inbox_dir.rglob("*")):
         if path.is_file():
             yield path
@@ -101,7 +104,7 @@ class _TakenIndex:
     def _for(self, subdir: str) -> set[str]:
         if subdir not in self._cache:
             taken: set[str] = set()
-            d = self.library_dir / subdir
+            d = checked(self.library_dir / subdir, self.library_dir)
             if d.is_dir():
                 taken = {p.name.lower() for p in d.iterdir() if p.is_file()}
             self._cache[subdir] = taken
@@ -116,7 +119,8 @@ class _TakenIndex:
 
 
 def plan(
-    cfg: Config, client: AIClient, ledger: Ledger, logger: logging.Logger | None = None
+    cfg: Config, client: AIClient, ledger: Ledger, logger: logging.Logger | None = None,
+    *, automatic: bool = False,
 ) -> tuple[list[Proposal], PlanStats]:
     log = logger or _NULL_LOG
     stats = PlanStats()
@@ -124,6 +128,7 @@ def plan(
     existing_subdirs = list_subdirs(cfg.paths.library_dir)
     system_prompt = prompt_mod.build_system_prompt(cfg, existing_subdirs)
     taken = _TakenIndex(cfg.paths.library_dir, cfg.paths.unsorted_subdir)
+    retried = set()
 
     log.info(
         "run start: inbox=%s library=%s send_mode=%s model=%s",
@@ -139,8 +144,22 @@ def plan(
             log.info("SKIP (criteria): %s - %s", name, reason)
             continue
 
-        file_hash = hash_file(path)
-        if ledger.seen(file_hash):
+        try:
+            path = checked(path, cfg.paths.inbox_dir)
+            file_hash = ledger.scan_hash(path)
+        except (OSError, ValueError, RuntimeError) as exc:
+            stats.errors += 1
+            log.error("FAIL (read): %s - %s", name, exc)
+            continue
+        entry = ledger.get(file_hash)
+        if entry and entry.decided:
+            if (automatic and entry.status == STATUS_PROPOSED
+                    and entry.metadata.get("automatic") and file_hash not in retried):
+                p = Proposal(**entry.metadata["proposal"])
+                if Path(p.original_path) == path:
+                    proposals.append(p)
+                    retried.add(file_hash)
+                    continue
             stats.skipped_seen += 1
             log.info("SKIP (already judged): %s", name)
             continue
@@ -171,19 +190,29 @@ def plan(
             )
         except AIError as exc:
             stats.errors += 1
-            log.error("FAIL (ai): %s - %s", name, exc.detail())
+            log.error("FAIL (ai): %s - %s", name,
+                      exc.detail(include_payloads=cfg.ai.log_payloads))
             ledger.upsert(LedgerEntry(file_hash=file_hash, original_name=name,
-                                      status=STATUS_ERROR, error=f"ai: {exc}"))
+                                      status=STATUS_ERROR, error=f"ai: {exc.detail()}"))
             continue
         except Exception as exc:  # noqa: BLE001 — any other client/parse failure
             stats.errors += 1
-            err = f"ai: {type(exc).__name__}: {exc}"
+            err = f"ai: {type(exc).__name__}"
             log.error("FAIL (ai): %s - %s", name, err)
             ledger.upsert(LedgerEntry(file_hash=file_hash, original_name=name,
                                       status=STATUS_ERROR, error=err))
             continue
 
-        proposal = _build_proposal(cfg, path, file_hash, decision, taken)
+        try:
+            proposal = _build_proposal(cfg, path, file_hash, decision, taken)
+        except (OSError, ValueError, RuntimeError) as exc:
+            stats.errors += 1
+            log.error("FAIL (destination): %s - %s", name, exc)
+            continue
+        if proposal is None:
+            stats.skipped_selection += 1
+            log.info("SKIP (collision): %s", name)
+            continue
         proposals.append(proposal)
         if proposal.unsorted:
             stats.unsorted += 1
@@ -193,13 +222,13 @@ def plan(
                  proposal.new_filename, proposal.confidence,
                  ", unsorted" if proposal.unsorted else "")
 
-        from .ledger import STATUS_PROPOSED, STATUS_UNSORTED
-
         ledger.upsert(LedgerEntry(
             file_hash=file_hash, original_name=name,
-            status=STATUS_UNSORTED if proposal.unsorted else STATUS_PROPOSED,
+            status=STATUS_PROPOSED,
             decision=decision.model_dump(),
+            metadata={"proposal": asdict(proposal), "automatic": automatic},
         ))
+        retried.add(file_hash)
 
     _log_summary(log, stats)
     return proposals, stats
@@ -217,22 +246,57 @@ def _log_summary(log: logging.Logger, stats: PlanStats) -> None:
              stats.skipped_selection, stats.skipped_no_content)
 
 
-def _build_proposal(cfg, path: Path, file_hash: str, decision, taken: _TakenIndex) -> Proposal:
+def pending_proposals(cfg: Config, ledger: Ledger) -> list[Proposal]:
+    """Recover original decisions, including pre-upgrade rows without full paths."""
+    from .ai.schema import Decision
+
+    pending = []
+    legacy = {}
+    for entry in ledger.by_status(STATUS_PROPOSED):
+        if "proposal" in entry.metadata:
+            pending.append(Proposal(**entry.metadata["proposal"]))
+        else:
+            legacy[entry.file_hash] = entry
+    if legacy:
+        taken = _TakenIndex(cfg.paths.library_dir, cfg.paths.unsorted_subdir)
+        for path in _walk(cfg):
+            path = checked(path, cfg.paths.inbox_dir)
+            if not legacy:
+                break
+            entry = legacy.pop(ledger.scan_hash(path), None)
+            if entry:
+                data = entry.decision.copy()
+                data["doc_type"] = data.get("doc_type") or "unknown"
+                data["summary"] = data.get("summary") or "Legacy decision without summary"
+                p = _build_proposal(cfg, path, entry.file_hash, Decision(**data), taken)
+                if p is None:
+                    raise ValueError(f"collision recovering {entry.original_name}")
+                pending.append(p)
+        if legacy:
+            raise ValueError(f"cannot locate {len(legacy)} pending originals")
+    return pending
+
+
+def _build_proposal(
+    cfg, path: Path, file_hash: str, decision, taken: _TakenIndex,
+) -> Proposal | None:
     ext = normalize_extension(path.suffix)
     base = sanitize_component(decision.filename, max_len=cfg.naming.max_filename_len)
     base = with_date_prefix(base, decision.date, cfg.naming.date_prefix)
     base = sanitize_component(base, max_len=cfg.naming.max_filename_len)
 
     low_conf = decision.confidence < cfg.categorization.confidence_threshold
-    new_dir_blocked = decision.is_new_subdir and not cfg.naming.allow_new_subdirs
+    desired = sanitize_subdir(decision.subdir)
+    new_dir_blocked = (
+        not cfg.naming.allow_new_subdirs
+        and not checked(cfg.paths.library_dir / desired, cfg.paths.library_dir).is_dir()
+    )
     unsorted = low_conf or new_dir_blocked
 
-    subdir = cfg.paths.unsorted_subdir if unsorted else sanitize_subdir(decision.subdir)
+    subdir = cfg.paths.unsorted_subdir if unsorted else desired
     chosen = taken.claim(subdir, base, ext, cfg.apply.on_collision)
-    if chosen is None:  # on_collision == skip and it collided -> shunt to unsorted
-        unsorted = True
-        subdir = cfg.paths.unsorted_subdir
-        chosen = taken.claim(subdir, base, ext, "suffix") or f"{base}{ext}"
+    if chosen is None:
+        return None
 
     return Proposal(
         file_hash=file_hash,

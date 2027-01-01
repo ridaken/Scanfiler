@@ -67,7 +67,7 @@ class FakeGit:
             return self.head + "\n"
         if "rev-parse" in args and any(a.endswith("^{commit}") for a in args):
             return self.tag_commit + "\n"
-        if "rev-parse" in args and any(a.startswith("origin/") for a in args):
+        if "rev-parse" in args and any(a.startswith("refs/remotes/origin/") for a in args):
             return self.origin_commit + "\n"
         if "tag" in args:
             return "\n".join(self.tags) + "\n"
@@ -79,7 +79,10 @@ class FakeGit:
             return ""
         if "diff" in args:
             return "pyproject.toml\n" if self.pyproject_changed else ""
-        if "checkout" in args or "merge" in args:
+        if "show" in args:
+            return "SHA256:ssh" if "gpg.format=ssh" in args else "A" * 40
+        if "checkout" in args:
+            self.head = args[-1]
             return ""
         return ""
 
@@ -148,7 +151,7 @@ def test_dirty_tree_skips():
 def test_signature_failure_refuses():
     fake = FakeGit(verify_ok=False)
     deps, state, logs = _deps(fake)
-    perform_self_update(AutoUpdateConfig(enabled=True, verify_signature=True), deps)
+    perform_self_update(AutoUpdateConfig(enabled=True, allowed_gpg_fingerprints=["A"*40]), deps)
     assert not _did(fake, "checkout")
     assert any(lvl == "error" for lvl, _ in logs)
 
@@ -190,13 +193,14 @@ def test_post_step_failure_rolls_back():
     assert any(lvl == "error" for lvl, _ in logs)
 
 
-def test_branch_ref_uses_origin_and_merges():
+def test_branch_ref_pins_remote_commit():
     fake = FakeGit(origin_commit="branchsha")
     deps, state, _ = _deps(fake)
     perform_self_update(
         AutoUpdateConfig(enabled=True, verify_signature=False, ref="main"), deps
     )
-    assert _did(fake, "merge")
+    assert _did(fake, "merge-base")
+    assert fake.head == "branchsha"
     assert state["reexec"] is True
 
 
@@ -276,3 +280,32 @@ def test_default_deps_wired():
     deps = default_deps(AutoUpdateConfig(repo_dir="/repo"))
     assert deps.repo_dir == "/repo"
     assert callable(deps.run) and callable(deps.reexec)
+
+
+@pytest.mark.parametrize("fingerprints,accepted", [
+    ([], False), (["B" * 40], False), (["a" * 40], True),
+])
+def test_signer_allowlist(fingerprints, accepted):
+    fake = FakeGit()
+    deps, state, _ = _deps(fake)
+    cfg = AutoUpdateConfig(enabled=True, allowed_gpg_fingerprints=fingerprints)
+    assert perform_self_update(cfg, deps) is accepted
+    assert state["reexec"] is accepted
+    assert _did(fake, "checkout") is accepted
+
+
+def test_mismatched_checkout_rolls_back_before_install():
+    fake = FakeGit()
+    deps, state, _ = _deps(fake)
+
+    def wrong_head(command, args):
+        out = fake.run(command, args)
+        if "--detach" in args:
+            fake.head = "other"
+        return out
+
+    deps.run = wrong_head
+    cfg = AutoUpdateConfig(enabled=True, allowed_signers_file="/signers")
+    assert not perform_self_update(cfg, deps)
+    assert not _did(fake, "install") and not state["reexec"]
+    assert fake.head == "oldsha"

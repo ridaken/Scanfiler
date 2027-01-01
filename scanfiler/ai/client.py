@@ -2,9 +2,8 @@
 
 Works against llama-server, mlx-vlm, or any cloud OpenAI-compatible endpoint. The
 client is deliberately small and injectable so tests can swap in a stub (the same
-approach actual-ai-categorizer uses for its provider). On failure it raises AIError,
-which carries the status code, the (image-redacted) request, and the response body so
-the run log can record exactly what went wrong.
+approach actual-ai-categorizer uses for its provider). On failure AIError provides
+status and attempts by default. Payload logging requires explicit opt-in.
 """
 
 from __future__ import annotations
@@ -35,18 +34,18 @@ class AIError(RuntimeError):
         self.request = request
         self.response_text = response_text
 
-    def detail(self) -> str:
+    def detail(self, *, include_payloads: bool = False) -> str:
         """A single-line-ish summary with everything useful for the log."""
-        parts = [str(self)]
+        parts = [str(self) if include_payloads else "AI request failed"]
         if self.status_code is not None:
             parts.append(f"status_code={self.status_code}")
-        if self.url:
+        if include_payloads and self.url:
             parts.append(f"url={self.url}")
         if self.attempts is not None:
             parts.append(f"attempts={self.attempts}")
-        if self.response_text:
+        if include_payloads and self.response_text:
             parts.append(f"response={self.response_text[:4000]}")
-        if self.request is not None:
+        if include_payloads and self.request is not None:
             parts.append("request=" + json.dumps(self.request)[:8000])
         return " | ".join(parts)
 
@@ -123,7 +122,8 @@ class OpenAICompatClient:
                     time.sleep(min(2 ** attempt, 10))
 
         raise AIError(
-            f"AI request failed after {self.cfg.max_retries} attempts: {last_exc}",
+            f"AI request failed after {self.cfg.max_retries} attempts: "
+            f"{last_exc if self.cfg.log_payloads else type(last_exc).__name__}",
             status_code=status_code,
             url=url,
             attempts=self.cfg.max_retries,

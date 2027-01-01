@@ -10,10 +10,16 @@ from scanfiler.ai.schema import Decision
 from scanfiler.config import Config
 
 
-def _make_pdf(path: Path, text: str) -> None:
-    import fitz
+@pytest.fixture(autouse=True)
+def isolated_workdir(tmp_path, monkeypatch):
+    """Keep even default CLI output paths inside this test's temporary directory."""
+    monkeypatch.chdir(tmp_path)
 
-    doc = fitz.open()
+
+def _make_pdf(path: Path, text: str) -> None:
+    import pymupdf
+
+    doc = pymupdf.open()
     page = doc.new_page()
     page.insert_text((72, 72), text)
     doc.save(str(path))
@@ -93,7 +99,7 @@ class StubClient:
                             summary="Annual checkup.", tags=["health"], confidence=0.8)
         # The image carries no text -> low confidence on purpose.
         return Decision(filename="UnknownDrawing", subdir="Drawings", is_new_subdir=True,
-                        doc_type="drawing", confidence=0.2)
+                        doc_type="drawing", summary="Unknown drawing.", confidence=0.2)
 
 
 @pytest.fixture
