@@ -16,7 +16,9 @@ DEFAULT_PROPOSALS_PATH = "proposals.jsonl"
 
 
 def _load(args) -> Config:
-    return load_config(args.config)
+    if not hasattr(args, "loaded_config"):
+        args.loaded_config = load_config(args.config)
+    return args.loaded_config
 
 
 def _make_client(cfg: Config):
@@ -45,24 +47,15 @@ def cmd_init(args) -> int:
 
 
 def cmd_plan(args) -> int:
-    from .ledger import open_ledger
-    from .pipeline import plan
-    from .proposals import write_proposals
-    from .runlog import open_run_log
+    return _cycle(_load(args), args, automatic=False)
 
-    cfg = _load(args)
-    client = _make_client(cfg)
-    with open_run_log(cfg) as (log, log_path), open_ledger(cfg.logging.ledger_db) as ledger:
-        proposals, stats = plan(cfg, client, ledger, log)
-    if not args.dry_run:
-        write_proposals(args.proposals, proposals)
-        print(f"Wrote {len(proposals)} proposals to {args.proposals}")
-    else:
-        print("[dry-run] not writing proposals file")
-    print(_stats_line(stats))
-    if log_path:
-        print(f"log: {log_path}")
-    return 0
+
+def _print_result(result, tag="") -> int:
+    for message in result.messages:
+        print(message)
+    print(f"{tag}run={result.run_id} applied={result.applied} "
+          f"skipped={result.skipped} errors={result.errors}")
+    return int(bool(result.errors))
 
 
 def cmd_apply(args) -> int:
@@ -72,51 +65,62 @@ def cmd_apply(args) -> int:
 
     cfg = _load(args)
     proposals = list(read_proposals(args.proposals))
-    with open_ledger(cfg.logging.ledger_db) as ledger:
+    with open_ledger(cfg.logging.ledger_db, preview=args.dry_run) as ledger:
         result = apply_proposals(cfg, proposals, ledger, dry_run=args.dry_run)
-    tag = "[dry-run] " if args.dry_run else ""
-    print(f"{tag}run={result.run_id} applied={result.applied} "
-          f"skipped={result.skipped} errors={result.errors}")
-    return 0
+    return _print_result(result, "[dry-run] " if args.dry_run else "")
+
+
+def _cycle(cfg: Config, args, *, automatic: bool) -> int:
+    from contextlib import nullcontext
+
+    from .apply import apply_proposals
+    from .ledger import open_ledger
+    from .pipeline import plan
+    from .proposals import append_review
+    from .runlog import open_run_log
+
+    client = _make_client(cfg)
+    logging = nullcontext((None, None)) if args.dry_run else open_run_log(cfg)
+    with logging as (log, log_path), open_ledger(
+        cfg.logging.ledger_db, preview=args.dry_run
+    ) as ledger:
+        with nullcontext() if automatic else ledger.review_batch():
+            proposals, stats = plan(cfg, client, ledger, log, automatic=automatic)
+            if not automatic and not args.dry_run:
+                append_review(Path(args.proposals), proposals)
+                print(f"{len(proposals)} new proposals for {args.proposals}")
+        print(_stats_line(stats))
+        if log_path:
+            print(f"log: {log_path}")
+        if args.dry_run:
+            print("[dry-run] no changes saved")
+        if automatic:
+            result = apply_proposals(cfg, proposals, ledger, dry_run=args.dry_run)
+            if _print_result(result, "[auto-apply] "):
+                return 1
+        return int(bool(stats.errors))
 
 
 def _run_once(cfg: Config, args) -> int:
-    from .apply import apply_proposals
-    from .ledger import open_ledger
     from .lock import LockHeld, file_lock
-    from .pipeline import plan
-    from .proposals import write_proposals
-    from .runlog import open_run_log
 
-    # Check for + apply a newer release before doing any work. Done before the lock so a
-    # re-exec into the updated version doesn't deadlock against our own lockfile. On a
-    # dry run we never mutate the install.
-    if cfg.auto_update.enabled and not args.dry_run:
-        from .self_update import default_deps, perform_self_update
-
-        perform_self_update(cfg.auto_update, default_deps(cfg.auto_update))
-
-    client = _make_client(cfg)
-    lock_path = Path(cfg.logging.ledger_db).with_suffix(".lock")
     try:
-        with file_lock(lock_path):
-            with open_run_log(cfg) as (log, log_path), open_ledger(cfg.logging.ledger_db) as ledger:
-                proposals, stats = plan(cfg, client, ledger, log)
-                print(_stats_line(stats))
-                if log_path:
-                    print(f"log: {log_path}")
-                if cfg.apply.mode == "auto" and not args.dry_run:
-                    result = apply_proposals(cfg, proposals, ledger)
-                    print(f"[auto-apply] run={result.run_id} applied={result.applied} "
-                          f"skipped={result.skipped} errors={result.errors}")
-                else:
-                    if not args.dry_run:
-                        write_proposals(args.proposals, proposals)
-                        print(f"Wrote {len(proposals)} proposals to {args.proposals} "
-                              f"(review, then `scanfiler apply`)")
+        if args.dry_run:
+            return _cycle(cfg, args, automatic=cfg.apply.mode == "auto")
+        with file_lock(cfg.logging.ledger_db.with_suffix(".lock")):
+            restart = None
+            if cfg.auto_update.enabled:
+                from .self_update import default_deps, perform_self_update
+
+                deps = default_deps(cfg.auto_update)
+                update = cfg.auto_update.model_copy(update={"restart": False})
+                if perform_self_update(update, deps) and cfg.auto_update.restart:
+                    restart = deps.reexec
+            if not restart:
+                return _cycle(cfg, args, automatic=cfg.apply.mode == "auto")
+        restart()
     except LockHeld as exc:
         print(f"skip: {exc}")
-        return 0
     return 0
 
 
@@ -143,16 +147,31 @@ def cmd_undo(args) -> int:
     from .apply import undo
 
     cfg = _load(args)
-    n = undo(cfg, run_id=args.run, last=args.last or not args.run)
+    errors = []
+    n = undo(cfg, run_id=args.run, last=args.last or not args.run, errors=errors)
+    for error in errors:
+        print(error, file=sys.stderr)
     print(f"restored {n} files")
-    return 0
+    return int(bool(errors))
 
 
 def cmd_status(args) -> int:
     from .ledger import open_ledger
 
     cfg = _load(args)
-    with open_ledger(cfg.logging.ledger_db) as ledger:
+    with open_ledger(cfg.logging.ledger_db, preview=True) as ledger:
+        if args.pending or args.export:
+            from .pipeline import pending_proposals
+
+            pending = pending_proposals(cfg, ledger)
+            for p in pending:
+                print(f"{p.original_path} -> {p.subdir}/{p.new_filename}")
+            if args.export:
+                with Path(args.export).open("x", encoding="utf-8") as out:
+                    for p in pending:
+                        out.write(p.to_json() + "\n")
+            print(f"pending: {len(pending)}")
+            return 0
         counts = ledger.counts()
     if not counts:
         print("ledger empty.")
@@ -174,7 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     def add_dry(sp):
         sp.add_argument("--dry-run", action="store_true",
-                        help="decide + log but never touch disk")
+                        help="preview without writing decisions or filing documents")
 
     sp = sub.add_parser("init", help="scaffold a config.yaml")
     sp.set_defaults(func=cmd_init)
@@ -205,6 +224,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_undo)
 
     sp = sub.add_parser("status", help="show ledger counts")
+    sp.add_argument("--pending", action="store_true", help="list unapplied decisions")
+    sp.add_argument("--export", metavar="FILE", help="recover pending decisions in a new file")
     sp.set_defaults(func=cmd_status)
 
     return p
@@ -212,7 +233,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    import sqlite3
+
+    from .lock import LockHeld, file_lock
+
+    try:
+        if args.command in ("plan", "apply", "undo") and not getattr(args, "dry_run", False):
+            with file_lock(_load(args).logging.ledger_db.with_suffix(".lock")):
+                return args.func(args)
+        return args.func(args)
+    except (LockHeld, OSError, ValueError, sqlite3.Error) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

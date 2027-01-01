@@ -20,7 +20,7 @@ def test_open_string_when_no_existing_subdirs():
 
 
 def test_decision_defaults():
-    d = Decision(filename="X", subdir="Y", confidence=0.5)
+    d = Decision(filename="X", subdir="Y", confidence=0.5, doc_type="x", summary="doc")
     assert d.is_new_subdir is False
     assert d.tags == []
     assert d.date is None
@@ -41,3 +41,10 @@ def test_doctype_and_summary_are_non_empty():
     # date stays nullable, tags may be empty
     assert props["date"] == {"type": ["string", "null"]}
     assert "minItems" not in props["tags"]
+
+
+def test_metadata_required_locally():
+    import pytest
+
+    with pytest.raises(ValueError):
+        Decision.model_validate({"filename": "Scan", "subdir": "Docs", "confidence": 0.9})

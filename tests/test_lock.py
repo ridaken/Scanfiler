@@ -23,13 +23,24 @@ def test_lock_held_raises(tmp_path):
 
 
 def test_stale_lock_reclaimed_by_age(tmp_path):
-    # An old lock is reclaimed by age on every platform (crash safety net).
+    # A long-running live POSIX process still owns its lock.
     lp = tmp_path / "x.lock"
     lp.write_text(f"{os.getpid()} 0", encoding="utf-8")
     old = time.time() - _STALE_AGE_S - 60
     os.utime(lp, (old, old))
-    with file_lock(lp):
-        assert lp.exists()
+    if os.name == "nt":
+        with file_lock(lp):
+            assert lp.exists()
+    else:
+        with pytest.raises(LockHeld), file_lock(lp):
+            pass
+
+
+def test_fresh_lock_without_pid_cannot_be_stolen(tmp_path):
+    lp = tmp_path / "x.lock"
+    lp.touch()
+    with pytest.raises(LockHeld), file_lock(lp):
+        pass
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="PID liveness check is POSIX-only")

@@ -29,6 +29,7 @@ def test_log_records_events_and_summary(config, stub_client, workspace):
 
 
 def test_log_records_ai_failure_detail(config, workspace):
+    config.ai.log_payloads = True
     class _Failing:
         def decide(self, *a, **k):
             raise AIError(
@@ -57,3 +58,21 @@ def test_already_judged_skip_logged_on_second_run(config, stub_client, workspace
     text = path.read_text(encoding="utf-8")
     assert "SKIP (already judged):" in text
     assert stats.skipped_seen >= 1
+
+
+def test_default_logging_excludes_document_and_response(config):
+    class Failing:
+        def decide(self, *args):
+            raise AIError(
+                "server-message", status_code=503, attempts=2,
+                url="https://sensitive.example", request={"text": "medical-record"},
+                response_text="response-text",
+            )
+
+    with open_run_log(config) as (log, path), Ledger(config.logging.ledger_db) as ledger:
+        plan(config, Failing(), ledger, log)
+        errors = [e.error for e in ledger.by_status("error")]
+    for text in [path.read_text(encoding="utf-8"), *errors]:
+        assert "status_code=503" in text and "attempts=2" in text
+        for private in ("server-message", "medical-record", "response-text", "sensitive.example"):
+            assert private not in text

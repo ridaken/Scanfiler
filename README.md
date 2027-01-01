@@ -51,9 +51,26 @@ scanfiler run                  # one cycle; auto-applies if apply.mode=auto, els
 scanfiler loop                 # daemon on scheduler.polling_minutes (macOS/Windows)
 
 scanfiler status               # ledger counts
+scanfiler status --pending     # show original decisions still awaiting filing
+scanfiler status --export recovered.jsonl  # recover into a new review file
 scanfiler undo --last          # reverse the most recent apply run
-scanfiler <cmd> --dry-run      # decide + log, never touch disk
+scanfiler apply --dry-run      # show effective destinations without filing
 ```
+
+Repeated review runs add new scans to the existing file. Edits, comments and deleted
+lines survive later cycles. Edit `subdir` to approve a different destination, including
+for a low-confidence proposal. The `unsorted` flag records the original recommendation.
+Applying a completed proposal again skips it.
+
+If you lose the review file, use `status --export recovered.jsonl`, review the output
+and run `apply --proposals recovered.jsonl`. Export uses the stored proposals, including
+rows you removed to skip. Hand edits exist only in the review file. For older ledgers
+the tool matches original files by hash and rebuilds names using current settings.
+Recovery never calls the model or replaces an existing export.
+
+`plan`, `apply`, `run` and `loop` accept `--dry-run`. Previews use in-memory ledger
+state and leave review files, logs and documents untouched. Planning still contacts
+the configured model. Single commands return a nonzero exit status on partial failures.
 
 ## Try it on the bundled samples
 
@@ -89,9 +106,17 @@ Regenerate the samples any time with `python samples/generate_samples.py`.
 
 - Model output is never trusted raw: invalid chars, Windows reserved names, length,
   path traversal, and extension hijacking are all sanitized (`scanfiler/naming.py`).
-- Collisions are resolved against both existing files and other proposals in the batch.
-- Every move is recorded in `logs/audit.jsonl` and reversible with `undo`.
-- A lockfile prevents overlapping cron/timer runs from double-processing.
+- Discovery caches content hashes by file identity, size and timestamps. Apply reads
+  the bytes again and rejects changed sources. Links below the inbox and library roots
+  are refused. Use separate, access-controlled folders for documents and state.
+- Apply checks document and sidecar names again when filing. The default adds a suffix
+  on conflict. Explicit overwrite keeps hidden backups beside the destination for undo.
+- A move copies and verifies the destination and records it before removing the
+  original. Failed automatic filings can retry the stored decision on the next cycle.
+- Undo checks the audit record, ledger and file contents. A modified file or an
+  occupied restore path causes a conflict. Resolve it and retry. A successful reversal
+  makes the scan eligible for planning again. `--last` selects the last outstanding run.
+- A shared lock prevents overlapping manual changes and scheduled runs.
 - Local models keep medical/PII documents off the cloud.
 
 ## Deployment (Debian)
@@ -118,12 +143,12 @@ git fetch → pick target (latest release tag by default, or a branch)
 
 - **`ref`** — `latest-release` (newest `vX.Y.Z` tag; stable, recommended) or a branch
   name like `main` (bleeding edge).
-- **Signature verification (on by default).** Before applying, the target commit's
-  signature is checked with `git verify-commit`. If it isn't validly signed by a trusted
-  key, the update is **refused** (fail-closed) and the run continues on the current
-  version. Disable with `verify_signature: false` only if you understand the risk. For
-  SSH-signed commits, point `allowed_signers_file` at an allowed-signers file; for GPG,
-  import your public key into the deploy user's keyring and leave it unset.
+- **Signature verification (on by default).** Configure `allowed_signers_file` for
+  SSH-signed commits. For GPG, import the public key into the deploy user's keyring
+  and list the full signing key or signing subkey fingerprints in
+  `auto_update.allowed_gpg_fingerprints`. Verification refuses an empty allowlist.
+  The target must descend from the installed commit. Both branch and release tracking
+  check out the exact commit in detached mode and verify HEAD before installation.
 - **Fail-safe.** Any problem (offline, dirty tree, install error) is logged and the run
   continues on the current version; a failed install rolls the checkout back.
 - **Skipped** when not run from a git clone, when the working tree is dirty, and on
@@ -153,9 +178,11 @@ skipped (already judged): 0
 skipped (criteria):       1 (selection 0 + nothing-to-send 1)
 ```
 
-Failures log full diagnostics — status code, URL, the request (with base64 image data
-redacted to a size summary), and the response body — so you can see exactly what the
-server returned. Set `logging.enabled: false` to turn run logs off.
+Model errors log status and attempt counts by default. Only enable `ai.log_payloads`
+for troubleshooting on trusted data. It can expose document text, URLs and response
+bodies. Inline request images are replaced with size summaries. Even ordinary logs
+contain filenames. Restrict access to logs, proposals, metadata and the ledger.
+Set `logging.enabled: false` to turn run logs off. The audit journal remains enabled.
 
 ## Testing
 

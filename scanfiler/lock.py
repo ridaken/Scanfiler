@@ -36,11 +36,17 @@ def _pid_alive(pid: int) -> bool:
 def _is_stale(lock_path: Path) -> bool:
     try:
         content = lock_path.read_text(encoding="utf-8").strip()
-        pid = int(content.split()[0]) if content else -1
-    except (OSError, ValueError):
+        if not content:  # Another process may be between exclusive create and write.
+            return time.time() - lock_path.stat().st_mtime > _STALE_AGE_S
+        pid = int(content.split()[0])
+    except OSError:
+        return False
+    except ValueError:
         return True
     if not _pid_alive(pid):
         return True
+    if os.name != "nt":
+        return False
     try:
         age = time.time() - lock_path.stat().st_mtime
     except OSError:

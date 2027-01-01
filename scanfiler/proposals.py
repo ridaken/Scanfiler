@@ -8,6 +8,8 @@ line to skip a file).
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -25,7 +27,7 @@ class Proposal:
     date: str | None = None
     summary: str = ""
     tags: list[str] = field(default_factory=list)
-    # If True, apply routes to the _Unsorted subdir instead of `subdir`.
+    # Original routing reason only. The reviewed subdir is authoritative.
     unsorted: bool = False
 
     def to_json(self) -> str:
@@ -35,9 +37,40 @@ class Proposal:
 def write_proposals(path: str | Path, proposals: list[Proposal]) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        for p in proposals:
-            f.write(p.to_json() + "\n")
+    data = "".join(p.to_json() + "\n" for p in proposals).encode()
+    _publish(path, data)
+
+
+def _publish(path: Path, data: bytes, *, previous: bytes | None = None) -> None:
+    out = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    temp = Path(out.name)
+    try:
+        with out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        if previous is not None and path.read_bytes() != previous:
+            raise ValueError("review changed while saving, retry")
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def append_review(path: Path, proposals: list[Proposal]) -> None:
+    """Preserve hand edits, comments and intentional deletions between cycles."""
+    if path.is_symlink():
+        raise ValueError("refusing linked review file")
+    if not path.exists():
+        write_proposals(path, proposals)
+        return
+    if not proposals:
+        return
+    old = path.read_bytes()
+    existing = {p.file_hash for p in read_proposals(path)}
+    extra = "".join(p.to_json() + "\n" for p in proposals if p.file_hash not in existing)
+    if extra:
+        separator = b"\n" if old and not old.endswith(b"\n") else b""
+        _publish(path, old + separator + extra.encode(), previous=old)
 
 
 def read_proposals(path: str | Path) -> Iterator[Proposal]:
@@ -50,4 +83,12 @@ def read_proposals(path: str | Path) -> Iterator[Proposal]:
                 data = json.loads(line)
             except json.JSONDecodeError as exc:
                 raise ValueError(f"{path}:{line_no}: invalid JSON: {exc}") from exc
-            yield Proposal(**data)
+            try:
+                p = Proposal(**data)
+                if not all(isinstance(x, str) and x for x in (
+                    p.original_path, p.subdir, p.new_filename, p.file_hash
+                )) or not isinstance(p.unsorted, bool):
+                    raise ValueError("invalid proposal fields")
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{path}:{line_no}: {exc}") from exc
+            yield p

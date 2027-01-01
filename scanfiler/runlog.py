@@ -1,7 +1,7 @@
 """Per-run logging: a fresh timestamped log file for each plan/run invocation.
 
 The log records, per file, whether it was sent to the LLM, skipped (and why),
-processed, or failed (with full diagnostic detail on failure), plus an end-of-run
+processed, or failed, plus an end-of-run
 summary of the counts. Enabled by default; controlled by the [logging] config block.
 """
 

@@ -16,6 +16,7 @@ ai:
   request_timeout_s: 90
   max_retries: 3
   constrained_output: true              # force schema-valid JSON output
+  log_payloads: false                   # diagnostics can expose document text and responses
 
 extraction:
   pdf_max_pages: 2                      # only the first N pages go to the model
@@ -63,7 +64,8 @@ auto_update:
   install_deps: true                    # reinstall (pip install -e .) when pyproject.toml changed
   restart: true                         # re-exec into the new version so this run uses it
   verify_signature: true                # require a trusted commit signature (fail-closed)
-  # allowed_signers_file: /etc/scanfiler/allowed_signers  # SSH-signed commits; omit for gpg keyring
+  # allowed_signers_file: /etc/scanfiler/allowed_signers  # trusted SSH signing keys
+  allowed_gpg_fingerprints: []          # for GPG, list approved signing key fingerprints
   # repo_dir: /opt/scanfiler            # defaults to the repo root above the package
 
 prompt:

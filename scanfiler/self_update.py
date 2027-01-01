@@ -12,6 +12,7 @@ injected (run/reexec/env/log) so the logic is unit-testable without real git.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -39,49 +40,49 @@ class SelfUpdateDeps:
 class _Target:
     label: str
     commit: str
-    checkout: Callable[[], None]
 
 
-def perform_self_update(cfg: AutoUpdateConfig, deps: SelfUpdateDeps) -> None:
+def perform_self_update(cfg: AutoUpdateConfig, deps: SelfUpdateDeps) -> bool:
     if not cfg.enabled:
-        return
+        return False
 
     if deps.env.get(SENTINEL) == "1":
         deps.log("debug", "self-update: running freshly updated version; skipping check")
         deps.env.pop(SENTINEL, None)
-        return
+        return False
 
-    updated = False
     try:
         if not _is_git_repo(deps):
             deps.log("warn", f"self-update: {deps.repo_dir} is not a git repository; skipping")
-            return
+            return False
 
         deps.run("git", ["fetch", "--tags", "--prune", "--quiet", "origin"])
         old_head = _git(deps, ["rev-parse", "HEAD"])
         target = _resolve_target(cfg, deps)
         if target is None:
-            return  # _resolve_target already logged why
+            return False  # _resolve_target already logged why
 
         if target.commit == old_head:
             deps.log("info", f"self-update: already up to date ({target.label})")
-            return
+            return False
         if not _is_clean_tree(deps):
             deps.log("warn", "self-update: working tree has uncommitted changes; skipping")
-            return
+            return False
         if cfg.verify_signature and not _verify_commit(deps, cfg, target.commit):
             deps.log(
                 "error",
                 f"self-update: signature verification FAILED for {target.label} "
                 f"({target.commit[:8]}); refusing to update",
             )
-            return
+            return False
 
         deps.log("info", f"self-update: updating to {target.label}")
-        target.checkout()
-        updated = True
+        deps.run("git", ["merge-base", "--is-ancestor", old_head, target.commit])
+        deps.run("git", ["checkout", "--quiet", "--detach", target.commit])
 
         try:
+            if _git(deps, ["rev-parse", "HEAD"]) != target.commit:
+                raise RuntimeError("checkout does not match verified revision")
             if cfg.install_deps and _pyproject_changed(deps, old_head, target.commit):
                 deps.log("info", "self-update: dependencies changed; reinstalling")
                 deps.run(sys.executable, ["-m", "pip", "install", "-e", ".", "--quiet"])
@@ -92,14 +93,15 @@ def perform_self_update(cfg: AutoUpdateConfig, deps: SelfUpdateDeps) -> None:
                 f"rolling back to {old_head[:8]}",
             )
             _rollback(deps, old_head)
-            return
+            return False
     except Exception as err:  # noqa: BLE001
         deps.log("warn", f"self-update: check failed ({err}); continuing with current version")
-        return
+        return False
 
-    if updated and cfg.restart:
+    if cfg.restart:
         deps.log("info", "self-update: restarting into the updated version")
         deps.reexec()  # never returns
+    return True
 
 
 def _git(deps: SelfUpdateDeps, args: list[str]) -> str:
@@ -122,9 +124,18 @@ def _verify_commit(deps: SelfUpdateDeps, cfg: AutoUpdateConfig, commit: str) -> 
     if cfg.allowed_signers_file:
         args += ["-c", "gpg.format=ssh",
                  "-c", f"gpg.ssh.allowedSignersFile={cfg.allowed_signers_file}"]
-    args += ["verify-commit", "--raw", commit]
+    elif not cfg.allowed_gpg_fingerprints:
+        deps.log("error", "self-update: no trusted signers configured")
+        return False
     try:
-        deps.run("git", args)
+        deps.run("git", [*args, "verify-commit", "--raw", commit])
+        fingerprint = _git(deps, [*args, "show", "-s", "--format=%GF", commit])
+        if cfg.allowed_signers_file:
+            if not fingerprint.startswith("SHA256:"):
+                return False
+        elif (not re.fullmatch("[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", fingerprint)
+              or fingerprint.upper() not in {f.upper() for f in cfg.allowed_gpg_fingerprints}):
+            return False
         deps.log("info", f"self-update: signature verified for {commit[:8]}")
         return True
     except Exception:  # noqa: BLE001
@@ -143,7 +154,7 @@ def _resolve_target(cfg: AutoUpdateConfig, deps: SelfUpdateDeps) -> _Target | No
         tags = [
             t.strip()
             for t in _git(deps, ["tag", "-l", "v*.*.*", "--sort=-v:refname"]).splitlines()
-            if t.strip()
+            if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", t.strip())
         ]
         if not tags:
             deps.log("info", "self-update: no release tags found; skipping")
@@ -151,22 +162,15 @@ def _resolve_target(cfg: AutoUpdateConfig, deps: SelfUpdateDeps) -> _Target | No
         tag = tags[0]
         return _Target(
             label=tag,
-            commit=_git(deps, ["rev-parse", f"{tag}^{{commit}}"]),
-            checkout=lambda: deps.run(
-                "git", ["-c", "advice.detachedHead=false", "checkout", "--quiet", tag]
-            ),
+            commit=_git(deps, ["rev-parse", f"refs/tags/{tag}^{{commit}}"]),
         )
 
     branch = cfg.ref
 
-    def _checkout_branch() -> None:
-        deps.run("git", ["checkout", "--quiet", branch])
-        deps.run("git", ["merge", "--ff-only", "--quiet", f"origin/{branch}"])
-
+    deps.run("git", ["check-ref-format", f"refs/heads/{branch}"])
     return _Target(
         label=branch,
-        commit=_git(deps, ["rev-parse", f"origin/{branch}"]),
-        checkout=_checkout_branch,
+        commit=_git(deps, ["rev-parse", f"refs/remotes/origin/{branch}"]),
     )
 
 

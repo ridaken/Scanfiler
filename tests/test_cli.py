@@ -97,7 +97,9 @@ def test_run_triggers_self_update_when_enabled(config_file, monkeypatch):
     data["auto_update"] = {"enabled": True, "verify_signature": False}
     config_file.write_text(__import__("yaml").safe_dump(data), encoding="utf-8")
 
+    assert Path.cwd() == config_file.parent
     cli.main(["-c", str(config_file), "run"])
+    assert (config_file.parent / "proposals.jsonl").is_file()
     assert called["n"] == 1
 
 

@@ -43,6 +43,7 @@ class AIConfig(BaseModel):
     request_timeout_s: float = 90.0
     max_retries: int = 3
     constrained_output: bool = True
+    log_payloads: bool = False
 
 
 class ExtractionConfig(BaseModel):
@@ -110,7 +111,8 @@ class AutoUpdateConfig(BaseModel):
     install_deps: bool = True              # reinstall when pyproject.toml changed
     restart: bool = True                   # re-exec into the new version this run
     verify_signature: bool = True          # require a trusted commit signature (fail-closed)
-    allowed_signers_file: str | None = None  # SSH allowed-signers file; else system gpg trust
+    allowed_signers_file: str | None = None  # SSH signing keys approved for this deployment
+    allowed_gpg_fingerprints: list[str] = Field(default_factory=list)
     repo_dir: str | None = None            # defaults to the repo root above the package
 
 
