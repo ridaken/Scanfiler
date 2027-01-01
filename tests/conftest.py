@@ -17,9 +17,9 @@ def isolated_workdir(tmp_path, monkeypatch):
 
 
 def _make_pdf(path: Path, text: str) -> None:
-    import fitz
+    import pymupdf
 
-    doc = fitz.open()
+    doc = pymupdf.open()
     page = doc.new_page()
     page.insert_text((72, 72), text)
     doc.save(str(path))

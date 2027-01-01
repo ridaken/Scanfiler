@@ -18,9 +18,9 @@ INBOX = Path(__file__).resolve().parent / "inbox"
 
 
 def _receipt_pdf(path: Path) -> None:
-    import fitz
+    import pymupdf
 
-    doc = fitz.open()
+    doc = pymupdf.open()
     page = doc.new_page()
     lines = [
         "RIVERSIDE AUTO SERVICE",

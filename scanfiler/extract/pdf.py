@@ -1,4 +1,4 @@
-"""PDF extraction via PyMuPDF (fitz): text layer + first-N-page rasterization."""
+"""PDF extraction via PyMuPDF: text layer + first-N-page rasterization."""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ _RICH_TEXT_MIN = 200
 
 
 def extract_pdf(path: Path, cfg: ExtractionConfig) -> ExtractResult:
-    import fitz
+    import pymupdf
 
-    with fitz.open(path) as doc:
+    with pymupdf.open(path) as doc:
         n = min(cfg.pdf_max_pages, doc.page_count)
         text_parts: list[str] = []
         for i in range(n):
